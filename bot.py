@@ -23,6 +23,7 @@ from telegram.ext import (
 
 from config import TELEGRAM_TOKEN, GEMINI_API_KEY, BOT_NAME, SYSTEM_PROMPT
 from holidays import holidays_context
+import morning
 from tagging import (
     can_tag_all, looks_like_tag_request, sanitize, tag_marker, enforce_tag_rules,
 )
@@ -531,6 +532,56 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             pass
 
 
+# ─── Утреннее приветствие ─────────────────────────────────────
+
+async def send_morning_greeting(bot) -> None:
+    """Пишет утреннее приветствие в общую ветку чата."""
+    chat_id = morning.MORNING_CHAT_ID
+    now = datetime.now(MOSCOW_TZ)
+    text = await ask_ai(morning.build_prompt(now), [], "Утро")
+    text = morning.clean_morning_text(text) if text else ""
+    if not text:
+        logger.warning("Утреннее приветствие: Gemini не ответил — беру заготовку")
+        text = morning.fallback_text()
+    await bot.send_message(chat_id=chat_id, text=text)
+    # Запоминаем, что Сова написала утром (чтобы могла поддержать разговор про свою игру)
+    chat_histories[chat_id].append({"role": "assistant", "content": text})
+    save_history(chat_id, chat_histories[chat_id])
+    logger.info("Утреннее приветствие отправлено: %s", text[:60])
+
+
+async def morning_loop(bot) -> None:
+    """Каждый день в 8:00 МСК отправляет приветствие. Если бот был выключен в это время — пропускает день."""
+    while True:
+        try:
+            target = morning.next_morning(datetime.now(MOSCOW_TZ))
+            logger.info("Следующее утреннее приветствие: %s МСК", target.strftime("%d.%m %H:%M"))
+            # Спим короткими шагами — так время не собьётся, даже если часы подскочат
+            while datetime.now(MOSCOW_TZ) < target:
+                await asyncio.sleep(min(30, max(1, (target - datetime.now(MOSCOW_TZ)).total_seconds())))
+            # Если проспали больше 15 минут (хостинг «уснул») — день пропускаем
+            if (datetime.now(MOSCOW_TZ) - target).total_seconds() > 15 * 60:
+                logger.warning("Утреннее приветствие пропущено: опоздание больше 15 минут")
+                continue
+            await send_morning_greeting(bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error("Ошибка утреннего приветствия: %s", e, exc_info=True)
+            await asyncio.sleep(60)  # не крутимся в бесконечной ошибке
+            # target уже в прошлом → следующий круг возьмёт завтрашнее утро
+
+
+async def on_startup(app) -> None:
+    app.bot_data["morning_task"] = asyncio.create_task(morning_loop(app.bot))
+
+
+async def on_shutdown(app) -> None:
+    task = app.bot_data.get("morning_task")
+    if task:
+        task.cancel()
+
+
 # ─── Запуск ───────────────────────────────────────────────────
 
 def main() -> None:
@@ -545,7 +596,7 @@ def main() -> None:
     web_thread = threading.Thread(target=start_web_server, daemon=True)
     web_thread.start()
 
-    app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
+    app = ApplicationBuilder().token(TELEGRAM_TOKEN).post_init(on_startup).post_shutdown(on_shutdown).build()
 
     # Команды
     app.add_handler(CommandHandler("start", cmd_start))
