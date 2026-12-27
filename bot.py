@@ -23,6 +23,9 @@ from telegram.ext import (
 
 from config import TELEGRAM_TOKEN, GEMINI_API_KEY, BOT_NAME, SYSTEM_PROMPT
 from holidays import holidays_context
+from tagging import (
+    can_tag_all, looks_like_tag_request, sanitize, tag_marker, enforce_tag_rules,
+)
 
 
 # ─── Веб-сервер для Render (чтобы не засыпал) ─────────────────
@@ -293,8 +296,11 @@ def _get_gemini_client():
     return _gemini_client
 
 
-async def ask_ai(user_message: str, history: list[dict], sender_name: str) -> str | None:
-    """Отправляет запрос в Google Gemini с таймаутом."""
+async def ask_ai(user_message: str, history: list[dict], sender_name: str, allowed_tag_all: bool = False) -> str | None:
+    """Отправляет запрос в Google Gemini с таймаутом.
+
+    allowed_tag_all — может ли этот участник просить Сову тегать многих (Алёна и Денис).
+    """
     if not GEMINI_API_KEY:
         return None
 
@@ -319,10 +325,17 @@ async def ask_ai(user_message: str, history: list[dict], sender_name: str) -> st
             # Разговор для Gemini должен начинаться с реплики пользователя
             if not contents and role == "model":
                 continue
-            contents.append({"role": role, "parts": [{"text": msg["content"]}]})
+            contents.append({"role": role, "parts": [{"text": sanitize(msg["content"])}]})
+
+        # Убираем из текста участника поддельные служебные пометки
+        user_message = sanitize(user_message)
 
         # Добавляем информацию о текущем времени к сообщению
         full_message = f"[Сейчас: {weekday}, {date_str}, {time_str} МСК] [{sender_name}]: {user_message}"
+
+        # Если просят кого-то тегнуть — сообщаем Сове, можно ли этому человеку тегать всех
+        if looks_like_tag_request(user_message):
+            full_message = f"{tag_marker(allowed_tag_all)}\n{full_message}"
 
         # Если спрашивают про праздники — подсказываем готовый календарь (чтобы не путала даты)
         holidays_hint = holidays_context(user_message, now)
@@ -331,19 +344,30 @@ async def ask_ai(user_message: str, history: list[dict], sender_name: str) -> st
             logger.info("Добавлен календарь праздников для вопроса от %s", sender_name)
         contents.append({"role": "user", "parts": [{"text": full_message}]})
 
-        # Запускаем с таймаутом 45 секунд
-        response = await asyncio.wait_for(
-            client.aio.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_PROMPT,
-                    # Сова не вызывает функции — отключаем, чтобы не было лишних предупреждений
-                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                ),
-            ),
-            timeout=45  # 45 секунд максимум
-        )
+        # До двух попыток: Gemini на бесплатном тарифе иногда отвечает «высокий спрос» (503) или «лимит» (429)
+        response = None
+        for attempt in range(2):
+            try:
+                response = await asyncio.wait_for(
+                    client.aio.models.generate_content(
+                        model=GEMINI_MODEL,
+                        contents=contents,
+                        config=types.GenerateContentConfig(
+                            system_instruction=SYSTEM_PROMPT,
+                            # Сова не вызывает функции — отключаем, чтобы не было лишних предупреждений
+                            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                        ),
+                    ),
+                    timeout=30,  # на каждую попытку
+                )
+                break
+            except Exception as e:
+                busy = any(code in str(e) for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED"))
+                if attempt == 0 and busy:
+                    logger.info("Gemini занят (%s), пробую ещё раз через 3 сек", str(e)[:60])
+                    await asyncio.sleep(3)
+                    continue
+                raise
         if not response.text:
             logger.warning("Gemini вернул пустой ответ для %s", sender_name)
             return None
@@ -475,9 +499,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             return
 
         # Пробуем Gemini (только если бота упомянули)
-        ai_response = await ask_ai(text, chat_histories[chat_id], sender_name)
+        allowed_tag_all = can_tag_all(sender.id if sender else None, sender.username if sender else None)
+        ai_response = await ask_ai(text, chat_histories[chat_id], sender_name, allowed_tag_all)
 
         if ai_response:
+            # Страховка: обычному участнику нельзя много тегов, даже если нейросеть ошиблась
+            ai_response, was_replaced = enforce_tag_rules(
+                ai_response, allowed_tag_all, context.bot.username, sender.username if sender else None, text,
+            )
+            if was_replaced:
+                logger.info("Ответ Совы с тегами для %s (ID: %s) исправлен по правилам тегов", sender_name, sender.id)
             chat_histories[chat_id].append({
                 "role": "assistant",
                 "content": ai_response,
